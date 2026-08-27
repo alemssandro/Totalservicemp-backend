@@ -32,6 +32,7 @@ db.exec(`
     hora_salida TEXT,
     id_puesto INTEGER NOT NULL,
     dias_trabajados TEXT NOT NULL DEFAULT '111111',
+    monto_manual REAL,
     activo INTEGER NOT NULL DEFAULT 1,
     creado_en TEXT DEFAULT (datetime('now')),
     actualizado_en TEXT DEFAULT (datetime('now')),
@@ -50,6 +51,19 @@ db.exec(`
     FOREIGN KEY (id_admin) REFERENCES administradores(id)
   );
 `);
+
+// --- Migración: agrega columnas nuevas a bases de datos ya existentes ---
+// (necesario porque planilla.db puede haberse creado antes de que estas
+// columnas existieran; CREATE TABLE IF NOT EXISTS no las agrega solo).
+function ensureColumn(tabla, columna, definicion) {
+  const cols = db.prepare(`PRAGMA table_info(${tabla})`).all();
+  const existe = cols.some((c) => c.name === columna);
+  if (!existe) {
+    db.exec(`ALTER TABLE ${tabla} ADD COLUMN ${columna} ${definicion}`);
+    console.log(`[migración] Columna "${columna}" agregada a "${tabla}".`);
+  }
+}
+ensureColumn("trabajadores", "monto_manual", "REAL");
 
 // --- Semilla inicial: solo se ejecuta si las tablas están vacías ---
 function seedIfEmpty() {

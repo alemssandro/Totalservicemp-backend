@@ -16,6 +16,7 @@ function calcularPago(tarifaSemanal, diasTrabajadosStr) {
 }
 
 function trabajadorConPago(row) {
+  const tieneMontoManual = row.monto_manual !== null && row.monto_manual !== undefined;
   return {
     id: row.id,
     dni: row.dni,
@@ -28,7 +29,10 @@ function trabajadorConPago(row) {
     tarifaSemanal: row.tarifa_semanal,
     dias: row.dias_trabajados.split("").map((d) => d === "1"),
     diasTrabajados: row.dias_trabajados.split("").filter((d) => d === "1").length,
-    pago: calcularPago(row.tarifa_semanal, row.dias_trabajados),
+    montoManual: tieneMontoManual ? row.monto_manual : null,
+    // Si el admin puso un monto especial para este trabajador, ese manda.
+    // Si no, se calcula automáticamente según puesto y días trabajados.
+    pago: tieneMontoManual ? row.monto_manual : calcularPago(row.tarifa_semanal, row.dias_trabajados),
   };
 }
 
@@ -95,8 +99,53 @@ const server = http.createServer(async (req, res) => {
     // GET /api/puestos
     if (req.method === "GET" && url.pathname === "/api/puestos") {
       if (!requireAuth(req, res)) return;
-      const puestos = db.prepare("SELECT * FROM puestos").all();
+      const puestos = db.prepare("SELECT * FROM puestos ORDER BY nombre ASC").all();
       return sendJSON(res, 200, puestos);
+    }
+
+    // POST /api/puestos  (crear un puesto de trabajo nuevo, ej. "Pintor")
+    if (req.method === "POST" && url.pathname === "/api/puestos") {
+      if (!requireAuth(req, res)) return;
+      const b = await readBody(req);
+      const nombre = (b.nombre || "").trim();
+      const tarifa = Number(b.tarifaSemanal);
+      if (!nombre) return sendJSON(res, 400, { error: "El nombre del puesto es obligatorio." });
+      if (!Number.isFinite(tarifa) || tarifa <= 0) return sendJSON(res, 400, { error: "La tarifa semanal debe ser un número mayor a 0." });
+
+      const existente = db.prepare("SELECT id FROM puestos WHERE nombre = ?").get(nombre);
+      if (existente) return sendJSON(res, 409, { error: "Ya existe un puesto con ese nombre." });
+
+      const info = db.prepare("INSERT INTO puestos (nombre, tarifa_semanal) VALUES (?, ?)").run(nombre, tarifa);
+      const puesto = db.prepare("SELECT * FROM puestos WHERE id = ?").get(info.lastInsertRowid);
+      return sendJSON(res, 201, puesto);
+    }
+
+    // PUT /api/puestos/:id  (editar el nombre y/o la tarifa semanal de un puesto;
+    // afecta el pago calculado de todos los trabajadores que tengan ese puesto,
+    // salvo los que tengan un monto especial propio)
+    if (req.method === "PUT" && parts[0] === "api" && parts[1] === "puestos" && parts[2]) {
+      if (!requireAuth(req, res)) return;
+      const id = Number(parts[2]);
+      const actual = db.prepare("SELECT * FROM puestos WHERE id = ?").get(id);
+      if (!actual) return sendJSON(res, 404, { error: "Puesto no encontrado." });
+
+      const b = await readBody(req);
+      const nombre = b.nombre !== undefined ? String(b.nombre).trim() : actual.nombre;
+      let tarifa = actual.tarifa_semanal;
+      if (b.tarifaSemanal !== undefined) {
+        tarifa = Number(b.tarifaSemanal);
+        if (!Number.isFinite(tarifa) || tarifa <= 0) return sendJSON(res, 400, { error: "La tarifa semanal debe ser un número mayor a 0." });
+      }
+      if (!nombre) return sendJSON(res, 400, { error: "El nombre del puesto es obligatorio." });
+
+      if (nombre !== actual.nombre) {
+        const choque = db.prepare("SELECT id FROM puestos WHERE nombre = ? AND id != ?").get(nombre, id);
+        if (choque) return sendJSON(res, 409, { error: "Ya existe otro puesto con ese nombre." });
+      }
+
+      db.prepare("UPDATE puestos SET nombre = ?, tarifa_semanal = ? WHERE id = ?").run(nombre, tarifa, id);
+      const puesto = db.prepare("SELECT * FROM puestos WHERE id = ?").get(id);
+      return sendJSON(res, 200, puesto);
     }
 
     // GET /api/trabajadores  (lista completa, con pago calculado)
@@ -125,10 +174,15 @@ const server = http.createServer(async (req, res) => {
       if (!puesto) return sendJSON(res, 400, { error: "Puesto inválido." });
 
       const diasStr = (b.dias || [true, true, true, true, true, true]).map((d) => (d ? "1" : "0")).join("");
+      let montoManual = null;
+      if (b.montoManual !== undefined && b.montoManual !== null && b.montoManual !== "") {
+        montoManual = Number(b.montoManual);
+        if (!Number.isFinite(montoManual) || montoManual < 0) return sendJSON(res, 400, { error: "El monto especial debe ser un número válido." });
+      }
       const info = db.prepare(`
-        INSERT INTO trabajadores (dni, nombre_completo, num_hijos, hora_entrada, hora_salida, id_puesto, dias_trabajados)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).run(b.dni, b.nombre.trim(), b.hijos || 0, b.entrada || "07:00", b.salida || "16:00", puesto.id, diasStr);
+        INSERT INTO trabajadores (dni, nombre_completo, num_hijos, hora_entrada, hora_salida, id_puesto, dias_trabajados, monto_manual)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(b.dni, b.nombre.trim(), b.hijos || 0, b.entrada || "07:00", b.salida || "16:00", puesto.id, diasStr, montoManual);
 
       const row = db.prepare(`
         SELECT t.*, p.nombre AS puesto_nombre, p.tarifa_semanal FROM trabajadores t
@@ -153,9 +207,22 @@ const server = http.createServer(async (req, res) => {
       }
       const diasStr = b.dias ? b.dias.map((d) => (d ? "1" : "0")).join("") : actual.dias_trabajados;
 
+      // montoManual: si viene la clave en el body se actualiza (incluso a null,
+      // para volver al cálculo automático); si no viene, se deja como estaba.
+      let montoManual = actual.monto_manual;
+      if (Object.prototype.hasOwnProperty.call(b, "montoManual")) {
+        if (b.montoManual === null || b.montoManual === "") {
+          montoManual = null;
+        } else {
+          const n = Number(b.montoManual);
+          if (!Number.isFinite(n) || n < 0) return sendJSON(res, 400, { error: "El monto especial debe ser un número válido." });
+          montoManual = n;
+        }
+      }
+
       db.prepare(`
         UPDATE trabajadores SET nombre_completo = ?, num_hijos = ?, hora_entrada = ?, hora_salida = ?,
-          id_puesto = ?, dias_trabajados = ?, actualizado_en = datetime('now') WHERE id = ?
+          id_puesto = ?, dias_trabajados = ?, monto_manual = ?, actualizado_en = datetime('now') WHERE id = ?
       `).run(
         b.nombre ?? actual.nombre_completo,
         b.hijos ?? actual.num_hijos,
@@ -163,6 +230,7 @@ const server = http.createServer(async (req, res) => {
         b.salida ?? actual.hora_salida,
         idPuesto,
         diasStr,
+        montoManual,
         id
       );
 
@@ -200,7 +268,10 @@ const server = http.createServer(async (req, res) => {
         VALUES (?, ?, ?, ?, ?)
       `);
       for (const row of rows) {
-        insertPago.run(row.id, auth.sub, semana, row.dias_trabajados, calcularPago(row.tarifa_semanal, row.dias_trabajados));
+        const montoFinal = (row.monto_manual !== null && row.monto_manual !== undefined)
+          ? row.monto_manual
+          : calcularPago(row.tarifa_semanal, row.dias_trabajados);
+        insertPago.run(row.id, auth.sub, semana, row.dias_trabajados, montoFinal);
       }
 
       return sendJSON(res, 200, { trabajadores, total, semana, cantidadTrabajadores: trabajadores.length });
