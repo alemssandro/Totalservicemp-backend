@@ -1,0 +1,14 @@
+{
+  "name": "totalservicemp-planilla-backend",
+  "version": "1.0.0",
+  "description": "API real de planilla para TOTAL SERVICE M&P — sin dependencias externas (Node.js nativo).",
+  "main": "server.js",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node --env-file=.env server.js",
+    "dev": "node --watch --env-file=.env server.js"
+  },
+  "license": "UNLICENSED"
+}
